@@ -677,6 +677,21 @@ function downloadDataURL(dataUrl, filename) {
   a.href = dataUrl; a.download = filename; a.click();
 }
 
+async function downloadFromUrl(url, filename) {
+  try {
+    var res = await fetch(url);
+    var blob = await res.blob();
+    var burl = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = burl; a.download = filename; a.click();
+    setTimeout(function(){ URL.revokeObjectURL(burl); }, 1000);
+  } catch(e) {
+    // fallback: direct link
+    var a = document.createElement("a");
+    a.href = url; a.download = filename; a.target = "_blank"; a.click();
+  }
+}
+
 // ─── CSV Export ───────────────────────────────────────────────────────────────
 function exportCSV(requests) {
   var headers = ["ID","Type","Project","Teacher","Email","Department","Status","Priority","Material","Colour","Quantity","Filename","Submitted","Due Date","Est Time (h)","Filament Used (g)","Cost (AUD)","Job Type","Laser Material"];
@@ -4664,7 +4679,7 @@ async function scrapeModelUrl(url) {
               </div>}
               {(selReq.fileData||selReq.fileUrl)&&<div style={{ background:"#162032", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
                 <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>Design file stored{selReq.fileUrl?" (cloud)":""}</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
-                <button className="bh" onClick={function(){ selReq.fileUrl ? window.open(selReq.fileUrl,"_blank") : downloadDataURL(selReq.fileData, selReq.fileName); }} style={{ background:"#1e293b", color:"#3b82f6", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Download</button>
+                <button className="bh" onClick={function(){ selReq.fileUrl ? downloadFromUrl(selReq.fileUrl, selReq.fileName) : downloadDataURL(selReq.fileData, selReq.fileName); }} style={{ background:"#1e293b", color:"#3b82f6", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Download</button>
               </div>}
               {!selReq.fileData&&!selReq.fileUrl&&selReq.fileName&&<div style={{ background:"#162032", border:"1px dashed #334155", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
                 <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>File not stored (too large or uploaded before v2)</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
