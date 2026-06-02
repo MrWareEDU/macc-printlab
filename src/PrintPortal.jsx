@@ -645,6 +645,33 @@ function fileToBase64(file) {
   });
 }
 
+// ─── Cloudinary upload (unsigned) ────────────────────────────────────────────
+async function uploadToCloudinary(file) {
+  var cfg;
+  try { cfg = JSON.parse(localStorage.getItem("pl_cloudinary") || "null"); } catch(e) { cfg = null; }
+  if (!cfg || !cfg.cloudName || !cfg.uploadPreset) return null;
+  try {
+    var fd = new FormData();
+    fd.append("file", file);
+    fd.append("upload_preset", cfg.uploadPreset);
+    var res = await fetch("https://api.cloudinary.com/v1_1/" + cfg.cloudName + "/raw/upload", { method: "POST", body: fd });
+    if (!res.ok) return null;
+    var data = await res.json();
+    return data.secure_url || null;
+  } catch(e) { return null; }
+}
+
+// Returns { fileData, fileUrl } — Cloudinary URL if configured, else base64 for small files
+async function getFileStorage(file) {
+  var url = await uploadToCloudinary(file);
+  if (url) return { fileData: null, fileUrl: url };
+  if (file.size <= MAX_STORE_BYTES) {
+    var b64 = await fileToBase64(file);
+    return { fileData: b64, fileUrl: null };
+  }
+  return { fileData: null, fileUrl: null };
+}
+
 function downloadDataURL(dataUrl, filename) {
   var a = document.createElement("a");
   a.href = dataUrl; a.download = filename; a.click();
@@ -1880,7 +1907,7 @@ function FilamentPicker({ inv, form, setForm }) {
 }
 
 // ─── Laser / Cut Wizard ───────────────────────────────────────────────────────
-function LaserWizard({ form, setForm, step, setStep, submitted, confetti, laserFile, setLaserFile, lfileRef, onSubmit, requests, setFileData, setDims, fileData, dims }) {
+function LaserWizard({ form, setForm, step, setStep, submitted, confetti, laserFile, setLaserFile, lfileRef, onSubmit, requests, setFileData, setFileUrl, setDims, fileData, dims }) {
   var lfileDropRef = useRef(null);
 
   function handleLaserFile(file) {
@@ -1893,12 +1920,11 @@ function LaserWizard({ form, setForm, step, setStep, submitted, confetti, laserF
       var name = file.name.replace(/\.[^.]+$/, "").replace(/[_.]+/g," ").replace(/[-]+/g," ").split(" ").map(function(w){return w.length>0?w.charAt(0).toUpperCase()+w.slice(1).toLowerCase():w;}).join(" ").trim();
       setForm(function(f) { return Object.assign({}, f, { projectName: name }); });
     }
-    // Store file as base64 if small enough + parse SVG dimensions
-    if (file.size <= MAX_STORE_BYTES) {
-      fileToBase64(file).then(function(b64) { if(setFileData) setFileData(b64); });
-    } else {
-      if(setFileData) setFileData(null);
-    }
+    // Upload to Cloudinary if configured, else base64 for small files
+    getFileStorage(file).then(function(r) {
+      if(setFileData) setFileData(r.fileData);
+      if(setFileUrl) setFileUrl(r.fileUrl);
+    });
     if (ext === "svg") {
       var reader = new FileReader();
       reader.onload = function(e) {
@@ -2627,6 +2653,72 @@ alter publication supabase_realtime
   </div>;
 }
 
+// ─── Cloudinary File Storage Settings Modal ───────────────────────────────────
+function CloudinarySettingsModal({ onClose }) {
+  var scn=useState(function(){try{var c=JSON.parse(localStorage.getItem("pl_cloudinary")||"null");return c?c.cloudName:"";}catch(e){return "";}}); var cloudName=scn[0],setCloudName=scn[1];
+  var sup=useState(function(){try{var c=JSON.parse(localStorage.getItem("pl_cloudinary")||"null");return c?c.uploadPreset:"";}catch(e){return "";}}); var uploadPreset=sup[0],setUploadPreset=sup[1];
+  var stest=useState("idle"); var testState=stest[0],setTestState=stest[1];
+  async function save() {
+    if(!cloudName||!uploadPreset){setTestState("fail");return;}
+    setTestState("testing");
+    try {
+      var testFile = new Blob(["test"], {type:"text/plain"});
+      testFile.name="printlab-test.txt";
+      var fd = new FormData();
+      fd.append("file", testFile, "printlab-test.txt");
+      fd.append("upload_preset", uploadPreset);
+      var res = await fetch("https://api.cloudinary.com/v1_1/"+cloudName+"/raw/upload", {method:"POST",body:fd});
+      if(!res.ok){setTestState("fail");return;}
+      var data = await res.json();
+      if(!data.secure_url){setTestState("fail");return;}
+      localStorage.setItem("pl_cloudinary", JSON.stringify({cloudName:cloudName,uploadPreset:uploadPreset}));
+      setTestState("ok");
+    } catch(e) { setTestState("fail"); }
+  }
+  function clear() {
+    try{localStorage.removeItem("pl_cloudinary");}catch(e){}
+    setCloudName(""); setUploadPreset(""); setTestState("idle");
+  }
+  var isConfigured = (function(){try{var c=JSON.parse(localStorage.getItem("pl_cloudinary")||"null");return !!(c&&c.cloudName&&c.uploadPreset);}catch(e){return false;}})();
+  return <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.75)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:200, backdropFilter:"blur(4px)" }}>
+    <div style={{ width:"100%", maxWidth:520, background:"#1e293b", border:"1px solid #334155", borderRadius:14, overflow:"hidden" }}>
+      <div style={{ borderBottom:"1px solid #334155", padding:"14px 20px", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
+        <div>
+          <div style={{ fontSize:15, fontWeight:600 }}>File Storage — Cloudinary</div>
+          <div style={{ fontSize:11, color:"#64748b", marginTop:2 }}>Upload STL/laser files to Cloudinary instead of storing in the browser</div>
+        </div>
+        <button onClick={onClose} style={{ background:"none", border:"none", color:"#64748b", cursor:"pointer", fontSize:18 }}>×</button>
+      </div>
+      <div style={{ padding:20, display:"flex", flexDirection:"column", gap:14 }}>
+        <div style={{ background:"rgba(37,99,235,0.07)", border:"1px solid rgba(37,99,235,0.2)", borderRadius:8, padding:"12px 14px", fontSize:11, color:"#94a3b8", lineHeight:1.9 }}>
+          <strong style={{ color:"#60a5fa" }}>One-time setup (≈ 3 min):</strong><br/>
+          1. Create a free account at <strong style={{ color:"#e2e8f0" }}>cloudinary.com</strong><br/>
+          2. Go to <strong style={{ color:"#e2e8f0" }}>Settings → Upload</strong> and click <strong style={{ color:"#e2e8f0" }}>Add upload preset</strong><br/>
+          3. Set <strong style={{ color:"#e2e8f0" }}>Signing Mode</strong> to <strong style={{ color:"#e2e8f0" }}>Unsigned</strong>, save it<br/>
+          4. Copy your <strong style={{ color:"#e2e8f0" }}>Cloud Name</strong> from the dashboard and the preset name below
+        </div>
+        <div>
+          <Lbl>Cloud Name</Lbl>
+          <input value={cloudName} onChange={function(e){setCloudName(e.target.value.trim());setTestState("idle");}} placeholder="my-school-printlab" style={baseInput}/>
+        </div>
+        <div>
+          <Lbl>Upload Preset (unsigned)</Lbl>
+          <input value={uploadPreset} onChange={function(e){setUploadPreset(e.target.value.trim());setTestState("idle");}} placeholder="printlab_unsigned" style={baseInput}/>
+        </div>
+        {testState==="ok"&&<div style={{ background:"rgba(34,197,94,0.08)", border:"1px solid rgba(34,197,94,0.25)", borderRadius:8, padding:"10px 14px", fontSize:12, color:"#4ade80" }}>✓ Connected! Files will now upload to Cloudinary automatically.</div>}
+        {testState==="fail"&&<div style={{ background:"rgba(239,68,68,0.08)", border:"1px solid rgba(239,68,68,0.25)", borderRadius:8, padding:"10px 14px", fontSize:12, color:"#fca5a5" }}>✗ Test upload failed. Check your cloud name and that the preset is set to Unsigned.</div>}
+        <div style={{ display:"flex", gap:8 }}>
+          <button onClick={save} className="bh" style={{ flex:1, background:testState==="testing"?"#334155":"#0369a1", color:"#fff", border:"none", borderRadius:8, padding:"11px 0", fontFamily:"inherit", fontSize:13, cursor:"pointer", fontWeight:500 }}>{testState==="testing"?"Testing...":"Save & Test"}</button>
+          {isConfigured&&<button onClick={clear} style={{ flex:"0 0 auto", background:"rgba(239,68,68,0.08)", color:"#ef4444", border:"1px solid rgba(239,68,68,0.25)", borderRadius:8, padding:"11px 18px", fontFamily:"inherit", fontSize:13, cursor:"pointer" }}>Clear</button>}
+        </div>
+        <div style={{ fontSize:11, color:"#475569", lineHeight:1.7, paddingTop:8, borderTop:"1px solid #334155" }}>
+          Files are stored permanently in Cloudinary and accessible via direct URL. No file size limit beyond Cloudinary's free tier (10GB). Without this configured, files under 1.5MB fall back to browser storage.
+        </div>
+      </div>
+    </div>
+  </div>;
+}
+
 // ─── Email Settings Modal ─────────────────────────────────────────────────────
 function EmailSettingsModal({ onClose }) {
   var EJ_PUB = "pl_ej_pub"; var EJ_SVC = "pl_ej_svc"; var EJ_TPL = "pl_ej_tpl";
@@ -3236,6 +3328,7 @@ export default function PrintPortal() {
   var smenu=useState(false); var mobileMenu=smenu[0],setMobileMenu=smenu[1];
   var fileRef=useRef(null),dragRef=useRef(null);
   var sfiledata=useState(null); var stlFileData=sfiledata[0],setStlFileData=sfiledata[1];
+  var sfileurl=useState(null); var stlFileUrl=sfileurl[0],setStlFileUrl=sfileurl[1];
   var s3mf=useState(null); var stl3MFMeta=s3mf[0],setStl3MFMeta=s3mf[1];
   var sextra=useState([]); var extraFiles=sextra[0],setExtraFiles=sextra[1];
   var ssearch=useState(""); var searchQuery=ssearch[0],setSearchQuery=ssearch[1];
@@ -3257,6 +3350,8 @@ export default function PrintPortal() {
   var snotif=useState(function(){try{return typeof Notification!=="undefined"&&Notification.permission==="granted";}catch(e){return false;}}); var notifEnabled=snotif[0],setNotifEnabled=snotif[1];
   var stemail=useState(""); var trackEmail=stemail[0],setTrackEmail=stemail[1];
   var slasfile=useState(null); var laserFileData=slasfile[0],setLaserFileData=slasfile[1];
+  var slasurl=useState(null); var laserFileUrl=slasurl[0],setLaserFileUrl=slasurl[1];
+  var sclset=useState(false); var showCLSettings=sclset[0],setShowCLSettings=sclset[1];
   var ssvgdims=useState(null); var svgDims=ssvgdims[0],setSvgDims=ssvgdims[1];
 
   useEffect(function(){
@@ -3572,10 +3667,10 @@ async function scrapeModelUrl(url) {
       try{stats=parseSTL(buf);if(!stats)error="Could not parse STL.";}
       catch(e){error="Could not read file: "+e.message;}
     }
-    var fileData=null;
-    if(file.size<=MAX_STORE_BYTES){fileData=await fileToBase64(file);}
+    var storage=await getFileStorage(file);
+    var fileData=storage.fileData,fileUrl=storage.fileUrl;
     setExtraFiles(function(prev){return prev.map(function(ef){
-      return ef.id===entry.id?Object.assign({},ef,{stats:stats,fileData:fileData,meta3mf:meta3mf,error:error,parsing:false}):ef;
+      return ef.id===entry.id?Object.assign({},ef,{stats:stats,fileData:fileData,fileUrl:fileUrl,meta3mf:meta3mf,error:error,parsing:false}):ef;
     });});
   },[]);
 
@@ -3590,12 +3685,8 @@ async function scrapeModelUrl(url) {
     setStlError("");setStlFile(file);setStlStats(null);setParsing(true);
     var guessed=cleanName(file.name.replace(/\.(stl|3mf)$/i,""));
     setForm(function(f){return Object.assign({},f,{projectName:f.projectName?f.projectName:guessed});});
-    // Store file as base64 if small enough (done immediately, before async parsing)
-    if(file.size<=MAX_STORE_BYTES){
-      fileToBase64(file).then(function(b64){setStlFileData(b64);});
-    } else {
-      setStlFileData(null);
-    }
+    // Upload to Cloudinary if configured, else base64 for small files
+    getFileStorage(file).then(function(r){setStlFileData(r.fileData);setStlFileUrl(r.fileUrl);});
     try{
       var buf=await file.arrayBuffer();
       if(is3mf){
@@ -3637,10 +3728,10 @@ async function scrapeModelUrl(url) {
     var statsClean=null;
     if(stlStats){statsClean=Object.assign({},stlStats);delete statsClean.rawVertices;}
     var readyDate=estimateReadyDate(requests,{stlStats:statsClean,quantity:form.quantity});
-    var extraFilesClean=extraFiles.map(function(ef){var sc=ef.stats?Object.assign({},ef.stats):null;if(sc)delete sc.rawVertices;return{name:ef.file.name,size:ef.file.size,stats:sc,fileData:ef.fileData,is3mf:ef.is3mf};});
+    var extraFilesClean=extraFiles.map(function(ef){var sc=ef.stats?Object.assign({},ef.stats):null;if(sc)delete sc.rawVertices;return{name:ef.file.name,size:ef.file.size,stats:sc,fileData:ef.fileData,fileUrl:ef.fileUrl,is3mf:ef.is3mf};});
     var allHours=(statsClean?statsClean.estimatedHours:0)+extraFiles.reduce(function(a,ef){return a+(ef.stats?ef.stats.estimatedHours:0);},0);
     var combinedStats=statsClean?Object.assign({},statsClean,{estimatedHours:allHours}):null;
-    var req=Object.assign({},form,{id:Date.now()+"",fileName:stlFile.name,fileSize:stlFile.size,stlStats:combinedStats,fileData:stlFileData,extraFiles:extraFilesClean,urlScrapedData:urlScrapedData,submittedAt:new Date().toISOString(),status:"Pending",log:[],estimatedReadyDate:readyDate.toISOString(),is3mf:!!stl3MFMeta,meta3mf:stl3MFMeta});
+    var req=Object.assign({},form,{id:Date.now()+"",fileName:stlFile.name,fileSize:stlFile.size,stlStats:combinedStats,fileData:stlFileData,fileUrl:stlFileUrl,extraFiles:extraFilesClean,urlScrapedData:urlScrapedData,submittedAt:new Date().toISOString(),status:"Pending",log:[],estimatedReadyDate:readyDate.toISOString(),is3mf:!!stl3MFMeta,meta3mf:stl3MFMeta});
     var updated=[req].concat(requests);setRequests(updated);await saveReqs(updated);
     // Persist user details for autofill next time
     try { localStorage.setItem(UK, JSON.stringify({teacherName:form.teacherName,email:form.email,department:form.department})); } catch(e) {}
@@ -3668,7 +3759,7 @@ async function scrapeModelUrl(url) {
       sendEmail(req.email, req.teacherName, "Print Request Received - "+req.projectName, body);
     })();
     setTimeout(function(){setShowConfetti(false);},3000);
-    setTimeout(function(){setSubmitted(false);setStep(0);setForm(function(prev){return {teacherName:prev.teacherName,email:prev.email,department:prev.department,projectName:"",purpose:"",quantity:1,dueDate:"",material:"PLA",color:"",filamentId:"",notes:"",sourceUrl:"",priority:false,kla:"",syllabusOutcome:""};});setStlFile(null);setStlStats(null);setStlFileData(null);setStl3MFMeta(null);setExtraFiles([]);setUrlInfo("");setUrlScrapedData(null);setUrlScraping(false);setSubmittedReadyDate(null);},3500);
+    setTimeout(function(){setSubmitted(false);setStep(0);setForm(function(prev){return {teacherName:prev.teacherName,email:prev.email,department:prev.department,projectName:"",purpose:"",quantity:1,dueDate:"",material:"PLA",color:"",filamentId:"",notes:"",sourceUrl:"",priority:false,kla:"",syllabusOutcome:""};});setStlFile(null);setStlStats(null);setStlFileData(null);setStlFileUrl(null);setStl3MFMeta(null);setExtraFiles([]);setUrlInfo("");setUrlScrapedData(null);setUrlScraping(false);setSubmittedReadyDate(null);},3500);
   }
 
   async function handleLaserSubmit() {
@@ -3678,6 +3769,7 @@ async function scrapeModelUrl(url) {
       fileName: laserFile ? laserFile.name : "",
       fileSize: laserFile ? laserFile.size : 0,
       fileData: laserFileData,
+      fileUrl: laserFileUrl,
       svgDimsMM: svgDims,
       submittedAt: new Date().toISOString(),
       status: "Pending",
@@ -3708,6 +3800,7 @@ async function scrapeModelUrl(url) {
         kla:"",syllabusOutcome:"",priority:false};});
       setLaserFile(null);
       setLaserFileData(null);
+      setLaserFileUrl(null);
       setSvgDims(null);
     }, 3500);
   }
@@ -3987,6 +4080,7 @@ async function scrapeModelUrl(url) {
     {showLaserInv&&<LaserConsumablesModal laserInv={laserInv} setLaserInv={setLaserInv} onClose={function(){setShowLaserInv(false);}}/>}
     {showSBSettings&&<SupabaseSettingsModal sbUrl={sbUrl} setSbUrl={setSbUrl} sbKey={sbKey} setSbKey={setSbKey} sbConnected={sbConnected} setSbConnected={setSbConnected} onClose={function(){setShowSBSettings(false);}}/>}
     {showEJSettings&&<EmailSettingsModal onClose={function(){setShowEJSettings(false);}}/>}
+    {showCLSettings&&<CloudinarySettingsModal onClose={function(){setShowCLSettings(false);}}/>}
 
     {/* NAV */}
     <nav style={{ borderBottom:"1px solid #0d1220", background:"rgba(15,23,42,0.98)", backdropFilter:"blur(10px)", position:"sticky", top:0, zIndex:100 }}>
@@ -4095,9 +4189,9 @@ async function scrapeModelUrl(url) {
             <button className="bh" onClick={function(){setJobMode(null);setLaserStep(0);}} style={{ background:"transparent", color:"#64748b", border:"1px solid #111827", borderRadius:7, padding:"6px 14px", fontFamily:"'DM Mono',monospace", fontSize:10, cursor:"pointer" }}>← Back</button>
             <div style={{ fontSize:11, color:"#64748b" }}>New Request / Laser Cut</div>
           </div>
-          <LaserWizard form={lform} setForm={setLform} step={laserStep} setStep={setLaserStep} submitted={laserSubmitted} confetti={laserConfetti} laserFile={laserFile} setLaserFile={setLaserFile} lfileRef={lfileRef} onSubmit={handleLaserSubmit} requests={requests} setFileData={setLaserFileData} setDims={setSvgDims} fileData={laserFileData} dims={svgDims}/>
+          <LaserWizard form={lform} setForm={setLform} step={laserStep} setStep={setLaserStep} submitted={laserSubmitted} confetti={laserConfetti} laserFile={laserFile} setLaserFile={setLaserFile} lfileRef={lfileRef} onSubmit={handleLaserSubmit} requests={requests} setFileData={setLaserFileData} setFileUrl={setLaserFileUrl} setDims={setSvgDims} fileData={laserFileData} dims={svgDims}/>
         </div>}
-        {jobMode==="laser"&&laserSubmitted&&<LaserWizard form={lform} setForm={setLform} step={laserStep} setStep={setLaserStep} submitted={laserSubmitted} confetti={laserConfetti} laserFile={laserFile} setLaserFile={setLaserFile} lfileRef={lfileRef} onSubmit={handleLaserSubmit} requests={requests} setFileData={setLaserFileData} setDims={setSvgDims} fileData={laserFileData} dims={svgDims}/>}
+        {jobMode==="laser"&&laserSubmitted&&<LaserWizard form={lform} setForm={setLform} step={laserStep} setStep={setLaserStep} submitted={laserSubmitted} confetti={laserConfetti} laserFile={laserFile} setLaserFile={setLaserFile} lfileRef={lfileRef} onSubmit={handleLaserSubmit} requests={requests} setFileData={setLaserFileData} setFileUrl={setLaserFileUrl} setDims={setSvgDims} fileData={laserFileData} dims={svgDims}/>}
 
         {/* ── 3D Print wizard ── */}
         {jobMode==="print"&&(submitted?<div style={{ textAlign:"center", padding:"80px 0" }}>
@@ -4393,6 +4487,7 @@ async function scrapeModelUrl(url) {
               {admin&&admin.role==="Head of STEM"&&<button onClick={function(){setShowLaserInv(true);}} className="bh" style={{ background:"#1e293b", color:"#a78bfa", border:"1px solid #334155", borderRadius:6, padding:"6px 14px", fontSize:11, cursor:"pointer", fontFamily:"inherit" }}>Laser Consumables</button>}
               {admin&&<button onClick={function(){setShowSBSettings(true);}} className="bh" style={{ background:"#1e293b", color:"#64748b", border:"1px solid #334155", borderRadius:6, padding:"6px 14px", fontSize:11, cursor:"pointer", fontFamily:"inherit" }}>Shared Queue</button>}
               {admin&&<button onClick={function(){setShowEJSettings(true);}} className="bh" style={{ background:"#1e293b", color:"#64748b", border:"1px solid #334155", borderRadius:6, padding:"6px 14px", fontSize:11, cursor:"pointer", fontFamily:"inherit" }}>Email Settings</button>}
+              {admin&&<button onClick={function(){setShowCLSettings(true);}} className="bh" style={{ background:"#1e293b", color:"#0ea5e9", border:"1px solid #334155", borderRadius:6, padding:"6px 14px", fontSize:11, cursor:"pointer", fontFamily:"inherit" }}>File Storage</button>}
             </div>
           </div>
           <div style={{ display:"flex", gap:8, alignItems:"center", marginBottom:10 }}>
@@ -4567,11 +4662,11 @@ async function scrapeModelUrl(url) {
                 <div style={{ fontSize:12, color:"#f97316", marginBottom:4 }}>{selReq.fileName}</div>
                 {selReq.extraFiles.map(function(ef){return <div key={ef.name} style={{ fontSize:11, color:"#64748b", marginTop:2 }}>+ {ef.name}</div>;})}
               </div>}
-              {selReq.fileData&&<div style={{ background:"#162032", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
-                <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>Design file stored</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
-                <button className="bh" onClick={function(){downloadDataURL(selReq.fileData, selReq.fileName);}} style={{ background:"#1e293b", color:"#3b82f6", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Download</button>
+              {(selReq.fileData||selReq.fileUrl)&&<div style={{ background:"#162032", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+                <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>Design file stored{selReq.fileUrl?" (cloud)":""}</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
+                <button className="bh" onClick={function(){ selReq.fileUrl ? window.open(selReq.fileUrl,"_blank") : downloadDataURL(selReq.fileData, selReq.fileName); }} style={{ background:"#1e293b", color:"#3b82f6", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Download</button>
               </div>}
-              {!selReq.fileData&&selReq.fileName&&<div style={{ background:"#162032", border:"1px dashed #334155", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
+              {!selReq.fileData&&!selReq.fileUrl&&selReq.fileName&&<div style={{ background:"#162032", border:"1px dashed #334155", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
                 <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>File not stored (too large or uploaded before v2)</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
                 <button className="bh" onClick={function(){openMailto(selReq.email, "Re: "+selReq.projectName+" - Please resend file", "Hi "+selReq.teacherName+",\nCould you please resend your file "+selReq.fileName+" so we can start your print?\n\nThanks,\nPrint Lab");}} style={{ background:"#1e293b", color:"#94a3b8", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Request file</button>
               </div>}
