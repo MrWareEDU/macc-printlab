@@ -7,6 +7,7 @@ A full-featured 3D print job management system for teachers and lab admins at MA
 - **Teacher submission wizard** — 3-step form with STL upload, 3D preview, and auto-fill from URL or filename
 - **STL/design file storage** — uploaded files (up to 50MB) are stored in the browser's IndexedDB and downloadable by admins from the queue
 - **Live print queue** — admins approve/reject jobs with drag-to-reorder, status updates, and email notifications
+- **Admin new-job alerts** — every admin account is emailed automatically when a print, laser, or CAD request is submitted (EmailJS), and logged-in admins get a browser notification (🔔 in the nav)
 - **Machine schedule** — assign 3D print and laser jobs to time slots on the Bambu X1C and H2D, with next-free-slot auto-scheduling and conflict detection
 - **Filament inventory** — Bambu Lab catalog with stock tracking and shopping list generation
 - **Admin insights** — charts and tables broken down by department and teacher

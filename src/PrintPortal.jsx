@@ -170,6 +170,42 @@ async function sendEmail(to, toName, subject, body) {
   openMailto(to, subject, body);
 }
 
+// EmailJS config lives in shared storage so it syncs to every device via
+// Supabase — teachers' browsers need it to send emails on submission.
+var EJK = "pl_ej_cfg_v1";
+async function loadEmailCfg() {
+  var cfg = await sget(EJK);
+  if (cfg && cfg.pub) return cfg;
+  // Legacy: config saved to localStorage before shared storage existed
+  try {
+    var pub = localStorage.getItem("pl_ej_pub") || "";
+    var svc = localStorage.getItem("pl_ej_svc") || "";
+    var tpl = localStorage.getItem("pl_ej_tpl") || "";
+    if (pub && svc && tpl) return { pub: pub, svc: svc, tpl: tpl };
+  } catch(e) {}
+  return null;
+}
+async function saveEmailCfg(cfg) { await sset(EJK, cfg); }
+
+// Email every admin account when a new job is submitted. EmailJS only — the
+// Gmail-compose fallback would pop tabs on the teacher's screen mid-submit.
+async function notifyAdminsNewJob(req, kindLabel, detailLines) {
+  if (!(_ejs.pub && _ejs.svc && _ejs.tpl && window.emailjs)) return;
+  try {
+    var admins = await loadAdmins();
+    var subject = "New " + kindLabel + " — " + (req.projectName || req.projectGoal || "Untitled");
+    var body = [
+      "A new " + kindLabel + " is awaiting review in the Print Lab queue.", "",
+      "Project: " + (req.projectName || req.projectGoal || "—"),
+      "Teacher: " + req.teacherName + " (" + req.email + ")",
+      req.department ? "Department: " + req.department : ""
+    ].concat(detailLines || []).concat(["", "Review it here: " + window.location.href]).filter(Boolean).join("\n");
+    for (var i = 0; i < admins.length; i++) {
+      try { await window.emailjs.send(_ejs.svc, _ejs.tpl, { to_email: admins[i].email, to_name: admins[i].name, subject: subject, message: body }); } catch(e) {}
+    }
+  } catch(e) {}
+}
+
 // ─── Push notification helpers ────────────────────────────────────────────────
 var NOTIF_PERM_KEY = "pl_notif_perm_v1";
 var NOTIF_STATUS_KEY = "pl_notif_statuses_v1";
@@ -1159,18 +1195,7 @@ function TeacherStatus({ requests }) {
     });
     return ahead.length + 1;
   }
-  function getTotalHours(req) {
-    if (req.stlStats) return req.stlStats.estimatedHours * (req.quantity || 1) * 0.85;
-    if (req.jobCategory === "laser") {
-      var w = req.designWidth || (req.svgDimsMM ? req.svgDimsMM.wMM : 100);
-      var ht = req.designHeight || (req.svgDimsMM ? req.svgDimsMM.hMM : 100);
-      var area = parseFloat(w) * parseFloat(ht);
-      var factor = req.jobType === "Engrave" ? 1.0 : req.jobType === "Cut" ? 0.4 : req.jobType === "Engrave & Cut" ? 1.5 : 0.3;
-      var minutes = Math.max(5, Math.round((area / (800 * 60)) * 60 * factor * (req.quantity || 1)));
-      return minutes / 60;
-    }
-    return 2;
-  }
+  function getTotalHours(req) { return estJobHours(req); }
   var STATUS_INFO = {
     Pending:  { color:"#94a3b8", bg:"rgba(148,163,184,0.08)", border:"rgba(148,163,184,0.2)", label:"Awaiting Review",  icon:"⏸", msg:"Your request has been submitted and is waiting for admin review. You will receive an email once it is approved." },
     Queued:   { color:"#f59e0b", bg:"rgba(245,158,11,0.08)",  border:"rgba(245,158,11,0.2)",  label:"In Queue",         icon:"📋", msg:"Your request has been approved and is in the queue." },
@@ -2804,21 +2829,24 @@ alter publication supabase_realtime
 
 // ─── Email Settings Modal ─────────────────────────────────────────────────────
 function EmailSettingsModal({ onClose }) {
-  var EJ_PUB = "pl_ej_pub"; var EJ_SVC = "pl_ej_svc"; var EJ_TPL = "pl_ej_tpl";
-  var spub=useState(function(){try{return localStorage.getItem(EJ_PUB)||"";}catch(e){return "";}}); var pub=spub[0],setPub=spub[1];
-  var ssvc=useState(function(){try{return localStorage.getItem(EJ_SVC)||"";}catch(e){return "";}}); var svc=ssvc[0],setSvc=ssvc[1];
-  var stpl=useState(function(){try{return localStorage.getItem(EJ_TPL)||"";}catch(e){return "";}}); var tpl=stpl[0],setTpl=stpl[1];
+  var spub=useState(""); var pub=spub[0],setPub=spub[1];
+  var ssvc=useState(""); var svc=ssvc[0],setSvc=ssvc[1];
+  var stpl=useState(""); var tpl=stpl[0],setTpl=stpl[1];
   var stest=useState("idle"); var testState=stest[0],setTestState=stest[1];
+  useEffect(function(){
+    loadEmailCfg().then(function(cfg){ if (cfg) { setPub(cfg.pub); setSvc(cfg.svc); setTpl(cfg.tpl); } });
+  }, []);
   async function save() {
     setTestState("testing");
     try {
-      localStorage.setItem(EJ_PUB, pub); localStorage.setItem(EJ_SVC, svc); localStorage.setItem(EJ_TPL, tpl);
+      await saveEmailCfg({ pub: pub, svc: svc, tpl: tpl });
       var ok = initEmailJS(pub, svc, tpl);
       if (ok) { setTestState("ok"); } else { setTestState("fail"); }
     } catch(e) { setTestState("fail"); }
   }
-  function clear() {
-    try { localStorage.removeItem(EJ_PUB); localStorage.removeItem(EJ_SVC); localStorage.removeItem(EJ_TPL); } catch(e) {}
+  async function clear() {
+    await sdel(EJK);
+    try { localStorage.removeItem("pl_ej_pub"); localStorage.removeItem("pl_ej_svc"); localStorage.removeItem("pl_ej_tpl"); } catch(e) {}
     setPub(""); setSvc(""); setTpl(""); initEmailJS("","",""); setTestState("idle"); onClose();
   }
   return <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.75)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:200, backdropFilter:"blur(4px)" }}>
@@ -2843,7 +2871,7 @@ function EmailSettingsModal({ onClose }) {
           <div><Lbl>Service ID</Lbl><input value={svc} onChange={function(e){setSvc(e.target.value);setTestState("idle");}} placeholder="service_xxxxxxx" style={Object.assign({},baseInput,{fontSize:12})}/></div>
           <div><Lbl>Template ID</Lbl><input value={tpl} onChange={function(e){setTpl(e.target.value);setTestState("idle");}} placeholder="template_xxxxxxx" style={Object.assign({},baseInput,{fontSize:12})}/></div>
         </div>
-        {testState==="ok"&&<div style={{ background:"rgba(34,197,94,0.08)", border:"1px solid rgba(34,197,94,0.25)", borderRadius:8, padding:"10px 14px", fontSize:12, color:"#4ade80" }}>✓ Saved! Emails will now send automatically via EmailJS.</div>}
+        {testState==="ok"&&<div style={{ background:"rgba(34,197,94,0.08)", border:"1px solid rgba(34,197,94,0.25)", borderRadius:8, padding:"10px 14px", fontSize:12, color:"#4ade80" }}>✓ Saved! Emails now send automatically — including new-job alerts to every admin account. With the shared queue connected, this config syncs to teachers' devices too.</div>}
         {testState==="fail"&&<div style={{ background:"rgba(239,68,68,0.08)", border:"1px solid rgba(239,68,68,0.25)", borderRadius:8, padding:"10px 14px", fontSize:12, color:"#fca5a5" }}>✗ Could not initialise EmailJS. Check that your Public Key is correct and the EmailJS script loaded.</div>}
         <div style={{ display:"flex", gap:8 }}>
           <button onClick={save} disabled={!pub||!svc||!tpl} className="bh" style={{ flex:1, background:(!pub||!svc||!tpl)||testState==="testing"?"#334155":"#d97706", color:"#fff", border:"none", borderRadius:8, padding:"11px 0", fontFamily:"inherit", fontSize:13, cursor:"pointer", fontWeight:500 }}>{testState==="testing"?"Saving...":"Save"}</button>
@@ -3564,14 +3592,9 @@ export default function PrintPortal() {
     if (url && key) { var ok = initSupabase(url, key); setSbConnected(ok); }
   }, []);
 
-  // Init EmailJS if previously configured
+  // Init EmailJS if previously configured (shared storage → syncs across devices)
   useEffect(function(){
-    try {
-      var pub=localStorage.getItem("pl_ej_pub")||"";
-      var svc=localStorage.getItem("pl_ej_svc")||"";
-      var tpl=localStorage.getItem("pl_ej_tpl")||"";
-      if (pub && svc && tpl) initEmailJS(pub, svc, tpl);
-    } catch(e) {}
+    loadEmailCfg().then(function(cfg){ if (cfg) initEmailJS(cfg.pub, cfg.svc, cfg.tpl); });
   }, []);
 
   // Real-time subscription when Supabase is connected; fall back to 30s polling otherwise
@@ -3605,6 +3628,24 @@ export default function PrintPortal() {
     setShowReject(false);setRejectNote("");setShowFail(false);setFailNote("");
     setSchedOpen(false);setSchedDT("");setConfStart(false);
   },[selReq&&selReq.id]);
+
+  // Browser alert for logged-in admins when new jobs arrive (30s polling or
+  // Supabase realtime brings them in). Baseline the known ids on login so
+  // existing jobs don't fire a burst of notifications.
+  var seenJobIdsRef = useRef(null);
+  useEffect(function(){
+    if (!admin) { seenJobIdsRef.current = null; return; }
+    if (seenJobIdsRef.current === null) {
+      var m = {}; requests.forEach(function(r){ m[r.id] = true; });
+      seenJobIdsRef.current = m;
+      return;
+    }
+    requests.forEach(function(r){
+      if (seenJobIdsRef.current[r.id]) return;
+      seenJobIdsRef.current[r.id] = true;
+      if (r.status === "Pending") fireNotif("New " + (r.jobCategory === "laser" ? "laser/cutting" : "3D print") + " request", r.projectName + " — " + r.teacherName + (r.priority ? " (URGENT)" : ""), "newjob-" + r.id);
+    });
+  }, [requests, admin]);
 
   function syncSel(updated) { if(selReq){var f=updated.filter(function(r){return r.id===selReq.id;})[0];if(f)setSelReq(f);} }
   function handleLogin(a){setAdmin(a);if(a.mustReset)setShowCPw(true);}
@@ -3966,6 +4007,14 @@ async function scrapeModelUrl(url) {
       var body = parts.join("\n");
       sendEmail(req.email, req.teacherName, "Print Request Received - "+req.projectName, body);
     })();
+    notifyAdminsNewJob(req, "3D print request", [
+      "Material: "+req.material+" ("+req.color+")",
+      "Quantity: x"+req.quantity,
+      "File: "+req.fileName,
+      req.dueDate?"Needed by: "+new Date(req.dueDate+"T00:00:00").toLocaleDateString("en-AU",{weekday:"long",day:"numeric",month:"long"}):"",
+      req.stlStats?"Estimated print time: "+fmtH(req.stlStats.estimatedHours*req.quantity*0.85):"",
+      req.priority?"⚡ Marked URGENT":""
+    ]);
     setTimeout(function(){setShowConfetti(false);},3000);
     setTimeout(function(){setSubmitted(false);setStep(0);setForm(function(prev){return {teacherName:prev.teacherName,email:prev.email,department:prev.department,projectName:"",purpose:"",quantity:1,dueDate:"",material:"PLA",color:"",filamentId:"",notes:"",sourceUrl:"",priority:false,kla:"",syllabusOutcome:""};});setStlFile(null);setStlStats(null);setStlFileData(null);setStl3MFMeta(null);setExtraFiles([]);setUrlInfo("");setUrlScrapedData(null);setUrlScraping(false);setSubmittedReadyDate(null);},3500);
   }
@@ -3998,6 +4047,13 @@ async function scrapeModelUrl(url) {
       var body = parts.join("\n");
       sendEmail(req.email, req.teacherName, "Laser Request Received - "+req.projectName, body);
     })();
+    notifyAdminsNewJob(req, "laser/cutting request", [
+      "Job type: "+(req.jobType||"—"),
+      "Material: "+(req.laserMaterial||"—")+(req.thickness?" ("+req.thickness+"mm)":""),
+      "File: "+(req.fileName||"—"),
+      req.dueDate?"Needed by: "+new Date(req.dueDate+"T00:00:00").toLocaleDateString("en-AU",{weekday:"long",day:"numeric",month:"long"}):"",
+      req.priority?"⚡ Marked URGENT":""
+    ]);
     setTimeout(function() { setLaserConfetti(false); }, 3000);
     setTimeout(function() {
       setLaserSubmitted(false); setLaserStep(0);
@@ -4034,6 +4090,12 @@ async function scrapeModelUrl(url) {
       "Check your booking status at: "+window.location.href,"","Thanks,","MACC Print Lab"
     ].filter(Boolean);
     sendEmail(booking.email, booking.teacherName, "CAD Session Request Received - "+booking.projectGoal, parts.join("\n"));
+    notifyAdminsNewJob(booking, "CAD session request", [
+      "Help needed: "+(helpObj?helpObj.label:booking.helpType),
+      "Session type: "+booking.sessionType,
+      "Duration: "+(durObj?durObj.label:booking.duration+"min"),
+      "Preferred: "+(booking.preferredDays||[]).join("/")+" — "+(booking.preferredTimes||[]).join(", ")
+    ]);
   }
 
   async function scheduleCadBooking(id, dateTime, adminNote) {
@@ -4366,6 +4428,7 @@ async function scrapeModelUrl(url) {
             <div style={{ width:24, height:24, borderRadius:"50%", background:"#ea580c", display:"flex", alignItems:"center", justifyContent:"center", fontFamily:"'Syne',sans-serif", fontWeight:900, fontSize:11, color:"#fff" }}>{admin.name.charAt(0)}</div>
             <div><div style={{ fontSize:9, color:"#e2e8f0", lineHeight:1 }}>{admin.name}</div><div style={{ fontSize:7, color:"#64748b" }}>{admin.role}</div></div>
             <div style={{ display:"flex", gap:3, marginLeft:3 }}>
+              <button className="bh" title={notifEnabled?"New-job alerts on":"Enable new-job alerts"} onClick={function(){requestNotifPermission().then(function(p){setNotifEnabled(p==="granted");});}} style={{ background:notifEnabled?"rgba(34,197,94,0.1)":"none", border:"1px solid "+(notifEnabled?"rgba(34,197,94,0.3)":"#111827"), borderRadius:4, padding:"2px 5px", color:notifEnabled?"#4ade80":"#64748b", cursor:"pointer", fontSize:9 }}>🔔</button>
               <button className="bh" onClick={function(){setShowCPw(true);}} style={{ background:"none", border:"1px solid #111827", borderRadius:4, padding:"2px 5px", color:"#64748b", cursor:"pointer", fontSize:9 }}>🔑</button>
               <button className="bh" onClick={function(){setShowPrinterSettings(true);}} style={{ background:"none", border:"1px solid #111827", borderRadius:4, padding:"2px 5px", color:"#64748b", cursor:"pointer", fontSize:9 }}>🖨️</button>
               {admin.role==="Head of STEM"&&<button className="bh" onClick={function(){setShowMA(true);}} style={{ background:"none", border:"1px solid #111827", borderRadius:4, padding:"2px 5px", color:"#64748b", cursor:"pointer", fontSize:9 }}>👥</button>}
@@ -4848,7 +4911,7 @@ async function scrapeModelUrl(url) {
 
               {selReq.status==="Printing"&&selReq.printStartedAt&&(selReq.stlStats||selReq.jobCategory==="laser")&&<div style={{ background:"rgba(59,130,246,0.06)", border:"1px solid rgba(59,130,246,0.18)", borderRadius:10, padding:12 }}>
                 <div style={{ fontSize:10, color:"#64748b", marginBottom:8, fontWeight:500 }}>Live Print Countdown</div>
-                <Countdown startedAt={selReq.printStartedAt} totalHours={selReq.stlStats ? selReq.stlStats.estimatedHours*(selReq.quantity||1)*0.85 : (function(){var w=selReq.designWidth||(selReq.svgDimsMM?selReq.svgDimsMM.wMM:100);var h=selReq.designHeight||(selReq.svgDimsMM?selReq.svgDimsMM.hMM:100);var factor=selReq.jobType==="Engrave"?1.0:selReq.jobType==="Cut"?0.4:selReq.jobType==="Engrave & Cut"?1.5:0.3;return Math.max(5,Math.round((parseFloat(w)*parseFloat(h))/(800*60)*60*factor*(selReq.quantity||1)))/60;})()} />
+                <Countdown startedAt={selReq.printStartedAt} totalHours={estJobHours(selReq)} />
               </div>}
 
               <div className="g2s" style={{ gap:7 }}>
