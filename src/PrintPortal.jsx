@@ -36,6 +36,57 @@ function unsubscribeRealtimeQueue() {
   if (_sb && _sbChannel) { try { _sb.removeChannel(_sbChannel); } catch(e) {} _sbChannel = null; }
 }
 
+// ─── IndexedDB key-value store ────────────────────────────────────────────────
+// Primary local storage. localStorage caps out around 5MB which cannot hold
+// uploaded STL files, so everything goes through IndexedDB instead.
+var IDB_NAME = "printlab_db";
+var IDB_STORE = "kv";
+var _idbPromise = null;
+
+function openIDB() {
+  if (_idbPromise) return _idbPromise;
+  _idbPromise = new Promise(function(resolve, reject) {
+    var req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = function() { req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = function() { resolve(req.result); };
+    req.onerror = function() { _idbPromise = null; reject(req.error); };
+  });
+  return _idbPromise;
+}
+function idbGet(k) {
+  return openIDB().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var r = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE).get(k);
+      r.onsuccess = function() { resolve(r.result === undefined ? null : r.result); };
+      r.onerror = function() { reject(r.error); };
+    });
+  });
+}
+function idbSet(k, v) {
+  return openIDB().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(v, k);
+      tx.oncomplete = function() { resolve(); };
+      tx.onerror = function() { reject(tx.error); };
+    });
+  });
+}
+function idbDel(k) {
+  return openIDB().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).delete(k);
+      tx.oncomplete = function() { resolve(); };
+      tx.onerror = function() { reject(tx.error); };
+    });
+  });
+}
+
+// Values larger than this are kept local-only and not synced to Supabase
+// (a 50MB STL as base64 would blow past sane row/request sizes).
+var SB_MAX_VALUE_CHARS = 5000000;
+
 async function sget(k) {
   if (_sb) {
     try {
@@ -43,14 +94,25 @@ async function sget(k) {
       if (r.data) return JSON.parse(r.data.value);
     } catch(e) {}
   }
-  try { var r = await window.storage.get(k); return r ? JSON.parse(r.value) : null; } catch(e) { return null; }
+  try { var v = await idbGet(k); if (v != null) return JSON.parse(v); } catch(e) {}
+  // Legacy fallback for data saved before the IndexedDB migration
+  try { var s = localStorage.getItem(k); return s ? JSON.parse(s) : null; } catch(e) { return null; }
 }
 async function sset(k, v) {
   var str = JSON.stringify(v);
-  if (_sb) {
+  if (_sb && str.length <= SB_MAX_VALUE_CHARS) {
     try { await _sb.from("printlab_store").upsert({ key: k, value: str, updated_at: new Date().toISOString() }); } catch(e) {}
   }
-  try { await window.storage.set(k, str); } catch(e) {}
+  try { await idbSet(k, str); } catch(e) {
+    try { localStorage.setItem(k, str); } catch(e2) {}
+  }
+}
+async function sdel(k) {
+  if (_sb) {
+    try { await _sb.from("printlab_store").delete().eq("key", k); } catch(e) {}
+  }
+  try { await idbDel(k); } catch(e) {}
+  try { localStorage.removeItem(k); } catch(e) {}
 }
 
 // ─── Password hashing (PBKDF2 via Web Crypto — no library needed) ─────────────
@@ -146,21 +208,34 @@ function checkStatusChanges(requests, email) {
   });
   try { localStorage.setItem(NOTIF_STATUS_KEY, JSON.stringify(next)); } catch(e) {}
 }
+// Tracks which pl_fd_* keys are already persisted so status changes don't
+// rewrite multi-MB file blobs on every save
+var _fdSaved = {};
+
 async function loadReqs() {
   var reqs = (await sget(RK)) || [];
   // Merge separately-stored file data back in
   await Promise.all(reqs.map(async function(r, i) {
     var fd = await sget("pl_fd_" + r.id);
-    if (fd) reqs[i] = Object.assign({}, r, { fileData: fd });
+    if (fd) { _fdSaved["pl_fd_" + r.id] = true; }
+    var extra = r.extraFiles;
+    if (extra && extra.length) {
+      extra = await Promise.all(extra.map(async function(ef, j) {
+        var efd = await sget("pl_fd_" + r.id + "_" + j);
+        if (efd) { _fdSaved["pl_fd_" + r.id + "_" + j] = true; return Object.assign({}, ef, { fileData: efd }); }
+        return ef;
+      }));
+    }
+    if (fd || extra !== r.extraFiles) reqs[i] = Object.assign({}, r, fd ? { fileData: fd } : {}, { extraFiles: extra });
   }));
   return reqs;
 }
 async function saveReqs(reqs) {
   // Save each file separately so the main list stays small (prevents UI freeze)
   reqs.forEach(function(r) {
-    if (r.fileData) sset("pl_fd_" + r.id, r.fileData);
+    if (r.fileData && !_fdSaved["pl_fd_" + r.id]) { _fdSaved["pl_fd_" + r.id] = true; sset("pl_fd_" + r.id, r.fileData); }
     if (r.extraFiles) r.extraFiles.forEach(function(ef, i) {
-      if (ef.fileData) sset("pl_fd_" + r.id + "_" + i, ef.fileData);
+      if (ef.fileData && !_fdSaved["pl_fd_" + r.id + "_" + i]) { _fdSaved["pl_fd_" + r.id + "_" + i] = true; sset("pl_fd_" + r.id + "_" + i, ef.fileData); }
     });
   });
   // Strip fileData from the main list before JSON.stringify
@@ -173,6 +248,14 @@ async function saveReqs(reqs) {
     return s;
   });
   await sset(RK, stripped);
+}
+function deleteReqFiles(req) {
+  delete _fdSaved["pl_fd_" + req.id];
+  sdel("pl_fd_" + req.id);
+  (req.extraFiles || []).forEach(function(ef, i) {
+    delete _fdSaved["pl_fd_" + req.id + "_" + i];
+    sdel("pl_fd_" + req.id + "_" + i);
+  });
 }
 async function loadInv() { return (await sget(IK)) || buildDefaultInv(); }
 async function saveInv(i) { await sset(IK, i); }
@@ -495,6 +578,93 @@ function estimateReadyDate(requests, newReq) {
   return readyDate;
 }
 
+// ─── Machine scheduling ───────────────────────────────────────────────────────
+var MACHINES = {
+  print: { id:"print", name:"Bambu X1C — 3D Printer",   emoji:"🖨️", color:"#f97316" },
+  laser: { id:"laser", name:"Bambu H2D — Laser/Cutter", emoji:"🔴", color:"#a855f7" }
+};
+var LAB_OPEN_H = 8, LAB_CLOSE_H = 16; // jobs must START within lab hours; long prints may run past close
+
+function reqMachine(r) { return r.jobCategory === "laser" ? "laser" : "print"; }
+
+// Estimated duration in hours for any job type (3D print or laser)
+function estJobHours(r) {
+  if (r.stlStats) return r.stlStats.estimatedHours * (r.quantity || 1) * 0.85;
+  if (r.jobCategory === "laser") {
+    var w = parseFloat(r.designWidth) || (r.svgDimsMM ? r.svgDimsMM.wMM : 0) || 100;
+    var h = parseFloat(r.designHeight) || (r.svgDimsMM ? r.svgDimsMM.hMM : 0) || 100;
+    var factor = r.jobType === "Engrave" ? 1.0 : r.jobType === "Cut" ? 0.4 : r.jobType === "Engrave & Cut" ? 1.5 : 0.3;
+    return Math.max(5, Math.round((w * h / (800 * 60)) * 60 * factor * (r.quantity || 1))) / 60;
+  }
+  return 2;
+}
+
+function isSchedulable(r) { return r.status === "Pending" || r.status === "Queued"; }
+
+// Busy [start,end] ms intervals on a machine from scheduled/active jobs
+function machineBusyIntervals(requests, machine, excludeId) {
+  return requests.filter(function(r) {
+    if (r.id === excludeId || reqMachine(r) !== machine) return false;
+    if (r.status === "Printing" && r.printStartedAt) return true;
+    return !!r.scheduledAt && (r.status === "Pending" || r.status === "Queued");
+  }).map(function(r) {
+    var s = new Date(r.status === "Printing" && r.printStartedAt ? r.printStartedAt : r.scheduledAt).getTime();
+    return [s, s + Math.max(0.25, estJobHours(r)) * 3600000];
+  }).sort(function(a, b) { return a[0] - b[0]; });
+}
+
+function roundUpHalfHour(d) {
+  d = new Date(d); d.setSeconds(0, 0);
+  var m = d.getMinutes();
+  if (m !== 0 && m !== 30) d.setMinutes(m < 30 ? 30 : 60);
+  return d;
+}
+
+// First free slot on the job's machine: next half hour, weekdays, starting
+// within lab hours, skipping over already-scheduled jobs
+function findNextSlot(requests, req) {
+  var busy = machineBusyIntervals(requests, reqMachine(req), req.id);
+  var durMs = Math.max(0.25, estJobHours(req)) * 3600000;
+  var t = roundUpHalfHour(new Date(Date.now() + 5 * 60000));
+  for (var guard = 0; guard < 3000; guard++) {
+    if (t.getDay() === 0 || t.getDay() === 6 || t.getHours() >= LAB_CLOSE_H) {
+      t.setDate(t.getDate() + 1); t.setHours(LAB_OPEN_H, 0, 0, 0); continue;
+    }
+    if (t.getHours() < LAB_OPEN_H) { t.setHours(LAB_OPEN_H, 0, 0, 0); }
+    var start = t.getTime(), end = start + durMs, conflict = null;
+    for (var i = 0; i < busy.length; i++) { if (start < busy[i][1] && end > busy[i][0]) { conflict = busy[i]; break; } }
+    if (!conflict) return t;
+    t = roundUpHalfHour(new Date(conflict[1]));
+  }
+  return null;
+}
+
+function fmtSched(iso) {
+  var d = new Date(iso);
+  return d.toLocaleDateString("en-AU", { weekday:"short", day:"numeric", month:"short" }) + " " + d.toLocaleTimeString("en-AU", { hour:"2-digit", minute:"2-digit" });
+}
+
+// Value for <input type="datetime-local"> in LOCAL time (ISO slicing gives UTC)
+function toLocalDTValue(d) {
+  d = new Date(d);
+  var pad = function(n) { return (n < 10 ? "0" : "") + n; };
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+
+function sendScheduledEmail(req, when, admin) {
+  var m = MACHINES[reqMachine(req)];
+  var d = new Date(when);
+  var adminName = admin && admin.name ? admin.name : "Print Lab";
+  var body = ["Hi " + req.teacherName + ",", "", "Your " + (reqMachine(req) === "laser" ? "laser/cutting" : "3D print") + " job has been scheduled! 📅", "",
+    "Project: " + req.projectName,
+    "Machine: " + m.name,
+    "Scheduled: " + d.toLocaleDateString("en-AU", { weekday:"long", day:"numeric", month:"long" }) + " at " + d.toLocaleTimeString("en-AU", { hour:"2-digit", minute:"2-digit" }),
+    "Estimated duration: " + fmtH(estJobHours(req)),
+    "", "You'll get another email when the job starts and when it's ready to collect.", "", "Thanks,", adminName + ", Print Lab"
+  ].join("\n");
+  sendEmail(req.email, req.teacherName, "Job Scheduled - " + req.projectName, body);
+}
+
 function formatReadyDate(d) {
   var today = new Date();
   var diff = Math.ceil((d - today) / 86400000);
@@ -634,7 +804,10 @@ function getCx(t) {
 
 
 // ─── File Storage Helpers ─────────────────────────────────────────────────────
-var MAX_STORE_BYTES = 1500000; // 1.5MB raw = ~2MB base64
+// Files are stored as base64 data URLs in IndexedDB, which comfortably holds
+// real-world STL sizes. Files this large are kept on this device only —
+// anything under SB_MAX_VALUE_CHARS also syncs to Supabase when connected.
+var MAX_STORE_BYTES = 52428800; // 50MB
 
 function fileToBase64(file) {
   return new Promise(function(resolve) {
@@ -1070,6 +1243,7 @@ function TeacherStatus({ requests }) {
                       </div>
                       <div style={{ flex:1 }}>
                         <div style={{ fontSize:12, color:"#f1f5f9", fontWeight:500, marginBottom:3 }}>{pos===1?"You are next to print!":pos+" jobs ahead of yours"}</div>
+                        {req.scheduledAt&&<div style={{ fontSize:11, color:"#60a5fa", fontWeight:500 }}>📅 Scheduled: {new Date(req.scheduledAt).toLocaleDateString("en-AU",{weekday:"short",day:"numeric",month:"short"})} at {new Date(req.scheduledAt).toLocaleTimeString("en-AU",{hour:"2-digit",minute:"2-digit"})}</div>}
                         {req.estimatedReadyDate&&<div style={{ fontSize:11, color:"#64748b" }}>Estimated ready: {new Date(req.estimatedReadyDate).toLocaleDateString("en-AU",{weekday:"short",day:"numeric",month:"short"})}</div>}
                         {totalHrs>0&&<div style={{ fontSize:11, color:"#64748b", marginTop:2 }}>Estimated print time: {fmtH(totalHrs)}</div>}
                       </div>
@@ -2129,10 +2303,10 @@ function LaserWizard({ form, setForm, step, setStep, submitted, confetti, laserF
       <div>
         <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between" }}>
           <Lbl>Needed by</Lbl>
-          {form.dueDate&&stlStats&&<span style={{ fontSize:10, color:"#22c55e" }}>✓ Auto-estimated — adjust if needed</span>}
+          {form.dueDate&&laserFile&&<span style={{ fontSize:10, color:"#22c55e" }}>✓ Auto-estimated — adjust if needed</span>}
         </div>
         <input type="date" value={form.dueDate} min={new Date().toISOString().split("T")[0]} onChange={function(e){setForm(function(f){return Object.assign({},f,{dueDate:e.target.value});});}} style={Object.assign({},baseInput,{colorScheme:"dark"})}/>
-        {!form.dueDate&&!stlStats&&<div style={{ fontSize:10, color:"#64748b", marginTop:4 }}>Upload a file first for an automatic estimate</div>}
+        {!form.dueDate&&!laserFile&&<div style={{ fontSize:10, color:"#64748b", marginTop:4 }}>Upload a file first for an automatic estimate</div>}
       </div>
 
       <Card title="Safety acknowledgement">
@@ -3183,6 +3357,122 @@ function CadAdminPage({ bookings, admin, onSchedule, onComplete, onCancel, onDel
 }
 
 // ─── Main App ─────────────────────────────────────────────────────────────────
+// ─── Machine Schedule Page ────────────────────────────────────────────────────
+function SchedulePage({ requests, onAutoScheduleAll, onAutoSchedule, onUnschedule, onSelect }) {
+  var active = requests.filter(function(r){ return isSchedulable(r) || r.status === "Printing"; });
+  var scheduled = active.filter(function(r){ return r.scheduledAt || (r.status === "Printing" && r.printStartedAt); });
+  var unscheduled = active.filter(function(r){ return isSchedulable(r) && !r.scheduledAt; })
+    .sort(function(a,b){ return (b.priority?1:0)-(a.priority?1:0) || new Date(a.submittedAt)-new Date(b.submittedAt); });
+
+  // Detect overlapping jobs per machine
+  var conflictIds = {};
+  ["print","laser"].forEach(function(m){
+    var jobs = scheduled.filter(function(r){ return reqMachine(r) === m; }).map(function(r){
+      var s = new Date(r.status==="Printing"&&r.printStartedAt ? r.printStartedAt : r.scheduledAt).getTime();
+      return { id:r.id, s:s, e:s + Math.max(0.25, estJobHours(r))*3600000 };
+    }).sort(function(a,b){ return a.s-b.s; });
+    for (var i=1;i<jobs.length;i++){ if (jobs[i].s < jobs[i-1].e) { conflictIds[jobs[i].id]=true; conflictIds[jobs[i-1].id]=true; } }
+  });
+
+  // Group scheduled jobs by calendar day
+  var byDay = {};
+  scheduled.forEach(function(r){
+    var when = new Date(r.status==="Printing"&&r.printStartedAt ? r.printStartedAt : r.scheduledAt);
+    var key = when.getFullYear()+"-"+(when.getMonth()+1)+"-"+when.getDate();
+    (byDay[key] = byDay[key] || { date: new Date(when.getFullYear(),when.getMonth(),when.getDate()), jobs: [] }).jobs.push(r);
+  });
+  var days = Object.keys(byDay).map(function(k){ return byDay[k]; }).sort(function(a,b){ return a.date-b.date; });
+
+  function jobWhen(r){ return new Date(r.status==="Printing"&&r.printStartedAt ? r.printStartedAt : r.scheduledAt); }
+
+  function JobCard(r) {
+    var m = MACHINES[reqMachine(r)];
+    var conflict = conflictIds[r.id];
+    var when = jobWhen(r);
+    return <div key={r.id} className="rh" onClick={function(){ if(onSelect) onSelect(r); }} style={{ background:conflict?"rgba(239,68,68,0.06)":"#162032", border:"1px solid "+(conflict?"rgba(239,68,68,0.4)":m.color+"33"), borderRadius:8, padding:"10px 12px", display:"flex", alignItems:"center", gap:10 }}>
+      <div style={{ fontSize:18, flexShrink:0 }}>{m.emoji}</div>
+      <div style={{ flex:1, minWidth:0 }}>
+        <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" }}>
+          <span style={{ fontFamily:"'DM Mono',monospace", fontSize:12, color:m.color, fontWeight:600 }}>{when.toLocaleTimeString("en-AU",{hour:"2-digit",minute:"2-digit"})}</span>
+          <span style={{ fontSize:12, color:"#f1f5f9", fontWeight:500, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{r.projectName}</span>
+          {r.priority&&<span className="badge" style={{ background:"rgba(239,68,68,0.15)", color:"#fca5a5" }}>URGENT</span>}
+          {r.status==="Printing"&&<span className="badge badge-print">RUNNING</span>}
+          {conflict&&<span className="badge badge-failed">CONFLICT</span>}
+        </div>
+        <div style={{ fontSize:10, color:"#64748b", marginTop:2 }}>{r.teacherName} · {fmtH(estJobHours(r))} · x{r.quantity||1}{r.jobCategory==="laser"?" · "+(r.jobType||""):""}</div>
+      </div>
+      {r.status!=="Printing"&&<button className="bh" onClick={function(e){ e.stopPropagation(); onUnschedule(r.id); }} style={{ background:"none", border:"1px solid #334155", borderRadius:5, padding:"4px 9px", color:"#64748b", cursor:"pointer", fontSize:9, fontFamily:"inherit", flexShrink:0 }}>Remove</button>}
+    </div>;
+  }
+
+  return <div className="fu">
+    <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:16, flexWrap:"wrap", gap:10 }}>
+      <div>
+        <div style={{ fontSize:18, fontWeight:600, color:"#f1f5f9" }}>Machine Schedule</div>
+        <div style={{ fontSize:12, color:"#64748b", marginTop:2 }}>{scheduled.length} scheduled · {unscheduled.length} awaiting a slot · lab hours {LAB_OPEN_H}:00–{LAB_CLOSE_H}:00 weekdays</div>
+      </div>
+      {unscheduled.length>0&&<button className="bh" onClick={onAutoScheduleAll} style={{ background:"#7c3aed", color:"#fff", border:"none", borderRadius:8, padding:"10px 18px", fontFamily:"inherit", fontSize:12, cursor:"pointer", fontWeight:500 }}>⚡ Auto-schedule all ({unscheduled.length})</button>}
+    </div>
+
+    <div className="g2" style={{ marginBottom:20 }}>
+      {["print","laser"].map(function(mid){
+        var m = MACHINES[mid];
+        var count = scheduled.filter(function(r){ return reqMachine(r)===mid; }).length;
+        var hours = scheduled.filter(function(r){ return reqMachine(r)===mid; }).reduce(function(a,r){ return a+estJobHours(r); },0);
+        return <div key={mid} style={{ background:"#1e293b", border:"1px solid "+m.color+"33", borderRadius:10, padding:"14px 16px", display:"flex", alignItems:"center", gap:12 }}>
+          <div style={{ fontSize:28 }}>{m.emoji}</div>
+          <div><div style={{ fontSize:13, fontWeight:600, color:m.color }}>{m.name}</div><div style={{ fontSize:11, color:"#64748b", marginTop:2 }}>{count} job{count!==1?"s":""} scheduled · {fmtH(hours)} booked</div></div>
+        </div>;
+      })}
+    </div>
+
+    {days.length===0&&unscheduled.length===0&&<div style={{ textAlign:"center", padding:"60px 0" }}>
+      <div style={{ fontSize:44, marginBottom:12, opacity:0.15 }}>📅</div>
+      <div style={{ fontSize:14, color:"#475569" }}>Nothing scheduled — approved jobs will appear here once given a time slot</div>
+    </div>}
+
+    {days.map(function(day){
+      var isToday = new Date().toDateString()===day.date.toDateString();
+      return <div key={day.date.toISOString()} style={{ marginBottom:18 }}>
+        <div style={{ fontSize:12, fontWeight:600, color:isToday?"#f97316":"#94a3b8", marginBottom:8, letterSpacing:"0.04em" }}>
+          {isToday?"TODAY — ":""}{day.date.toLocaleDateString("en-AU",{weekday:"long",day:"numeric",month:"long"}).toUpperCase()}
+        </div>
+        <div className="g2">
+          {["print","laser"].map(function(mid){
+            var jobs = day.jobs.filter(function(r){ return reqMachine(r)===mid; }).sort(function(a,b){ return jobWhen(a)-jobWhen(b); });
+            return <div key={mid} style={{ display:"flex", flexDirection:"column", gap:8 }}>
+              {jobs.length===0
+                ?<div style={{ border:"1px dashed #1e293b", borderRadius:8, padding:"10px 12px", fontSize:10, color:"#334155" }}>{MACHINES[mid].emoji} No jobs</div>
+                :jobs.map(JobCard)}
+            </div>;
+          })}
+        </div>
+      </div>;
+    })}
+
+    {unscheduled.length>0&&<div style={{ marginTop:24 }}>
+      <div style={{ fontSize:12, fontWeight:600, color:"#f59e0b", marginBottom:8, letterSpacing:"0.04em" }}>AWAITING A SLOT ({unscheduled.length})</div>
+      <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+        {unscheduled.map(function(r){
+          var m = MACHINES[reqMachine(r)];
+          return <div key={r.id} className="rh" onClick={function(){ if(onSelect) onSelect(r); }} style={{ background:"#1e293b", border:"1px solid #334155", borderRadius:8, padding:"10px 12px", display:"flex", alignItems:"center", gap:10 }}>
+            <div style={{ fontSize:18, flexShrink:0 }}>{m.emoji}</div>
+            <div style={{ flex:1, minWidth:0 }}>
+              <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap" }}>
+                <span style={{ fontSize:12, color:"#f1f5f9", fontWeight:500 }}>{r.projectName}</span>
+                {r.priority&&<span className="badge" style={{ background:"rgba(239,68,68,0.15)", color:"#fca5a5" }}>URGENT</span>}
+                {r.status==="Pending"&&<span className="badge badge-pending">PENDING</span>}
+              </div>
+              <div style={{ fontSize:10, color:"#64748b", marginTop:2 }}>{r.teacherName} · est {fmtH(estJobHours(r))}{r.dueDate?" · due "+new Date(r.dueDate+"T00:00:00").toLocaleDateString("en-AU",{day:"numeric",month:"short"}):""}</div>
+            </div>
+            <button className="bh" onClick={function(e){ e.stopPropagation(); onAutoSchedule(r); }} style={{ background:"rgba(124,58,237,0.1)", border:"1px solid rgba(124,58,237,0.3)", borderRadius:6, padding:"6px 12px", color:"#a78bfa", cursor:"pointer", fontSize:10, fontFamily:"inherit", flexShrink:0 }}>⚡ Auto-schedule</button>
+          </div>;
+        })}
+      </div>
+    </div>}
+  </div>;
+}
+
 export default function PrintPortal() {
   var sw=useWidth();
   var isMobile=sw<768;
@@ -3239,7 +3529,9 @@ export default function PrintPortal() {
   var s3mf=useState(null); var stl3MFMeta=s3mf[0],setStl3MFMeta=s3mf[1];
   var sextra=useState([]); var extraFiles=sextra[0],setExtraFiles=sextra[1];
   var ssearch=useState(""); var searchQuery=ssearch[0],setSearchQuery=ssearch[1];
-  var ssel=useState({}); var selected=ssel[0],setSelected=ssel[1];
+  var sselected=useState({}); var selected=sselected[0],setSelected=sselected[1];
+  var sschedt=useState(""); var schedDT=sschedt[0],setSchedDT=sschedt[1];
+  var sschedopen=useState(false); var schedOpen=sschedopen[0],setSchedOpen=sschedopen[1];
   var selCount=Object.keys(selected).filter(function(k){return selected[k];}).length;
   var srej=useState(false); var showReject=srej[0],setShowReject=srej[1];
   var srejnote=useState(""); var rejectNote=srejnote[0],setRejectNote=srejnote[1];
@@ -3306,6 +3598,12 @@ export default function PrintPortal() {
     loadLaserInv().then(setLaserInv);
     loadCadBookings().then(setCadBookings);
   },[]);
+
+  // Reset transient panel state when switching between requests
+  useEffect(function(){
+    setShowReject(false);setRejectNote("");setShowFail(false);setFailNote("");
+    setSchedOpen(false);setSchedDT("");setConfStart(false);
+  },[selReq&&selReq.id]);
 
   function syncSel(updated) { if(selReq){var f=updated.filter(function(r){return r.id===selReq.id;})[0];if(f)setSelReq(f);} }
   function handleLogin(a){setAdmin(a);if(a.mustReset)setShowCPw(true);}
@@ -3809,6 +4107,7 @@ async function scrapeModelUrl(url) {
   }
   async function batchDelete() {
     var ids=Object.keys(selected).filter(function(k){return selected[k];});
+    requests.forEach(function(r){if(ids.indexOf(r.id)>=0)deleteReqFiles(r);});
     var updated=requests.filter(function(r){return ids.indexOf(r.id)<0;});
     setRequests(updated);await saveReqs(updated);setSelected({});if(selReq&&ids.indexOf(selReq.id)>=0)setSelReq(null);
   }
@@ -3831,7 +4130,54 @@ async function scrapeModelUrl(url) {
   }
 
   function addLog(req,msg){return(req.log||[]).concat([{msg:msg,by:admin?admin.name:"",at:new Date().toISOString()}]);}
-    function addLog(req,msg){return(req.log||[]).concat([{msg:msg,by:admin?admin.name:"",at:new Date().toISOString()}]);}
+
+  async function scheduleReq(req, when, notify) {
+    var iso = new Date(when).toISOString();
+    var updated = requests.map(function(r) {
+      if (r.id !== req.id) return r;
+      return Object.assign({}, r, {
+        scheduledAt: iso,
+        status: r.status === "Pending" ? "Queued" : r.status,
+        log: addLog(r, (r.scheduledAt ? "Rescheduled" : "Scheduled") + " on " + MACHINES[reqMachine(r)].name + " for " + fmtSched(iso))
+      });
+    });
+    setRequests(updated); await saveReqs(updated); syncSel(updated);
+    if (notify) sendScheduledEmail(req, iso, admin);
+  }
+
+  async function autoScheduleReq(req, notify) {
+    var slot = findNextSlot(requests, req);
+    if (!slot) return;
+    await scheduleReq(req, slot, notify);
+  }
+
+  async function unscheduleReq(id) {
+    var updated = requests.map(function(r) {
+      if (r.id !== id) return r;
+      var next = Object.assign({}, r, { log: addLog(r, "Removed from schedule") });
+      delete next.scheduledAt;
+      return next;
+    });
+    setRequests(updated); await saveReqs(updated); syncSel(updated);
+  }
+
+  // Auto-schedule every unscheduled Pending/Queued job, urgent first then oldest first
+  async function autoScheduleAll() {
+    var pendingJobs = requests.filter(function(r) { return isSchedulable(r) && !r.scheduledAt; })
+      .sort(function(a, b) { return (b.priority ? 1 : 0) - (a.priority ? 1 : 0) || new Date(a.submittedAt) - new Date(b.submittedAt); });
+    var updated = requests;
+    pendingJobs.forEach(function(job) {
+      var slot = findNextSlot(updated, job);
+      if (!slot) return;
+      var iso = slot.toISOString();
+      updated = updated.map(function(r) {
+        if (r.id !== job.id) return r;
+        return Object.assign({}, r, { scheduledAt: iso, status: r.status === "Pending" ? "Queued" : r.status,
+          log: addLog(r, "Auto-scheduled on " + MACHINES[reqMachine(r)].name + " for " + fmtSched(iso)) });
+      });
+    });
+    setRequests(updated); await saveReqs(updated); syncSel(updated);
+  }
 
   async function updateStatus(id,status,extra){
     var updated=requests.map(function(r){if(r.id!==id)return r;return Object.assign({},r,{status:status},extra||{},{log:addLog(r,"Status: "+status)});});
@@ -3866,7 +4212,7 @@ async function scrapeModelUrl(url) {
     setRequests(arr);await saveReqs(arr);
   }
 
-  async function deleteReq(id){var updated=requests.filter(function(r){return r.id!==id;});setRequests(updated);await saveReqs(updated);if(selReq&&selReq.id===id)setSelReq(null);}
+  async function deleteReq(id){var gone=requests.filter(function(r){return r.id===id;})[0];if(gone)deleteReqFiles(gone);var updated=requests.filter(function(r){return r.id!==id;});setRequests(updated);await saveReqs(updated);if(selReq&&selReq.id===id)setSelReq(null);}
 
   function getDueDateWarn(){
     if(!form.dueDate||!stlStats)return null;
@@ -3892,9 +4238,10 @@ async function scrapeModelUrl(url) {
     });
   })();
   var qs={pend:requests.filter(function(r){return r.status==="Pending";}).length,q:requests.filter(function(r){return r.status==="Queued";}).length,p:requests.filter(function(r){return r.status==="Printing";}).length,d:requests.filter(function(r){return r.status==="Done";}).length,f:requests.filter(function(r){return r.status==="Failed";}).length};
-  var isAdminView=view==="log"||view==="inventory"||view==="laser-inv"||view==="insights"||view==="report"||view==="cad";
+  var isAdminView=view==="log"||view==="schedule"||view==="inventory"||view==="laser-inv"||view==="insights"||view==="report"||view==="cad";
 
-  var TABS=[["submit","New Request",false],["status","My Status",false],["stats","Stats",false],["log","Queue ("+requests.length+")"+(qs.pend>0?" · "+qs.pend+" pending":""),true],["inventory","3D Filament",true],["laser-inv","Laser Stock",true],["cad","CAD Sessions"+(cadBookings.filter(function(b){return b.status==="Pending";}).length>0?" · "+cadBookings.filter(function(b){return b.status==="Pending";}).length:""),true],["insights","Insights",true],["report","Report",true]];
+  var unschedCount=requests.filter(function(r){return isSchedulable(r)&&!r.scheduledAt;}).length;
+  var TABS=[["submit","New Request",false],["status","My Status",false],["stats","Stats",false],["log","Queue ("+requests.length+")"+(qs.pend>0?" · "+qs.pend+" pending":""),true],["schedule","Schedule"+(unschedCount>0?" · "+unschedCount:""),true],["inventory","3D Filament",true],["laser-inv","Laser Stock",true],["cad","CAD Sessions"+(cadBookings.filter(function(b){return b.status==="Pending";}).length>0?" · "+cadBookings.filter(function(b){return b.status==="Pending";}).length:""),true],["insights","Insights",true],["report","Report",true]];
 
   return <div style={{ minHeight:"100vh", background:"#0f172a", fontFamily:"'Inter','Segoe UI','system-ui',-apple-system,sans-serif", color:"#f1f5f9" }}>
     <style>{`
@@ -4040,6 +4387,7 @@ async function scrapeModelUrl(url) {
       {view==="inventory"&&admin&&<FilamentInventory requests={requests} admin={admin}/>}
       {view==="laser-inv"&&admin&&<LaserInventoryPage laserInv={laserInv} setLaserInv={setLaserInv}/>}
       {view==="cad"&&admin&&<CadAdminPage bookings={cadBookings} admin={admin} onSchedule={scheduleCadBooking} onComplete={completeCadBooking} onCancel={cancelCadBooking} onDelete={deleteCadBooking}/>}
+      {view==="schedule"&&admin&&<SchedulePage requests={requests} onAutoScheduleAll={autoScheduleAll} onAutoSchedule={function(r){autoScheduleReq(r,true);}} onUnschedule={unscheduleReq} onSelect={function(r){setSelReq(r);setFilterStatus("All");setView("log");}}/>}
       {view==="insights"&&admin&&<AdminInsights requests={requests}/>}
       {view==="report"&&admin&&<MonthlyReport requests={requests}/>}
 
@@ -4442,6 +4790,7 @@ async function scrapeModelUrl(url) {
                   <div style={{ display:"flex", flexDirection:"column", alignItems:"flex-end", gap:6, flexShrink:0 }}>
                     <span style={{ background:SC[req.status]+"20", color:SC[req.status], border:"1px solid "+SC[req.status]+"40", borderRadius:4, padding:"3px 8px", fontSize:9, letterSpacing:"0.06em", textTransform:"uppercase" }}>{req.status}</span>
                     {due&&<div style={{ fontSize:10, color:over?"#ef4444":soon?"#f59e0b":"#64748b" }}>Due {due.toLocaleDateString("en-AU",{day:"numeric",month:"short"})}</div>}
+                    {req.scheduledAt&&!["Done","Cancelled","Failed"].includes(req.status)&&<div style={{ fontSize:9, color:"#60a5fa" }}>📅 {fmtSched(req.scheduledAt)}</div>}
                     <input type="checkbox" checked={isChecked} onChange={function(e){toggleSelect(req.id,e);}} onClick={function(e){e.stopPropagation();}} style={{ width:16, height:16, accentColor:"#2563eb" }}/>
                   </div>
                 </div>
@@ -4465,6 +4814,7 @@ async function scrapeModelUrl(url) {
                     <span style={{ fontSize:13, color:"#f1f5f9", fontWeight:500 }}>{req.projectName}</span>
                     {over&&<span style={{ fontSize:8, background:"rgba(239,68,68,0.15)", color:"#ef4444", borderRadius:3, padding:"2px 5px" }}>OVERDUE</span>}
                     {soon&&<span style={{ fontSize:8, background:"rgba(245,158,11,0.15)", color:"#f59e0b", borderRadius:3, padding:"2px 5px" }}>DUE SOON</span>}
+                    {req.scheduledAt&&!["Done","Cancelled","Failed"].includes(req.status)&&<span style={{ fontSize:8, background:"rgba(59,130,246,0.12)", color:"#60a5fa", borderRadius:3, padding:"2px 5px" }}>📅 {fmtSched(req.scheduledAt)}</span>}
                   </div>
                   <div style={{ fontSize:9, color:"#475569", marginTop:1 }}>{req.fileName}</div>
                 </div>
@@ -4565,14 +4915,17 @@ async function scrapeModelUrl(url) {
               {selReq.extraFiles&&selReq.extraFiles.length>0&&<div style={{ background:"#162032", border:"1px solid #334155", borderRadius:8, padding:"10px 14px" }}>
                 <div style={{ fontSize:10, color:"#64748b", marginBottom:6 }}>All files ({1+selReq.extraFiles.length} total)</div>
                 <div style={{ fontSize:12, color:"#f97316", marginBottom:4 }}>{selReq.fileName}</div>
-                {selReq.extraFiles.map(function(ef){return <div key={ef.name} style={{ fontSize:11, color:"#64748b", marginTop:2 }}>+ {ef.name}</div>;})}
+                {selReq.extraFiles.map(function(ef){return <div key={ef.name} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginTop:2 }}>
+                  <span style={{ fontSize:11, color:"#64748b" }}>+ {ef.name}</span>
+                  {ef.fileData&&<button className="bh" onClick={function(){downloadDataURL(ef.fileData, ef.name);}} style={{ background:"none", color:"#3b82f6", border:"none", fontSize:10, cursor:"pointer", fontFamily:"inherit", textDecoration:"underline", padding:0 }}>Download</button>}
+                </div>;})}
               </div>}
               {selReq.fileData&&<div style={{ background:"#162032", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
                 <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>Design file stored</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
                 <button className="bh" onClick={function(){downloadDataURL(selReq.fileData, selReq.fileName);}} style={{ background:"#1e293b", color:"#3b82f6", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Download</button>
               </div>}
               {!selReq.fileData&&selReq.fileName&&<div style={{ background:"#162032", border:"1px dashed #334155", borderRadius:8, padding:"10px 14px", display:"flex", alignItems:"center", justifyContent:"space-between" }}>
-                <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>File not stored (too large or uploaded before v2)</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
+                <div><div style={{ fontSize:10, color:"#64748b", marginBottom:2 }}>File not available on this device (over 50MB, submitted from another device without shared queue, or lost)</div><div style={{ fontSize:11, color:"#94a3b8" }}>{selReq.fileName}</div></div>
                 <button className="bh" onClick={function(){openMailto(selReq.email, "Re: "+selReq.projectName+" - Please resend file", "Hi "+selReq.teacherName+",\nCould you please resend your file "+selReq.fileName+" so we can start your print?\n\nThanks,\nPrint Lab");}} style={{ background:"#1e293b", color:"#94a3b8", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontSize:10, cursor:"pointer", fontFamily:"inherit" }}>Request file</button>
               </div>}
               {(function(){
@@ -4600,6 +4953,45 @@ async function scrapeModelUrl(url) {
               </div>}
 
               <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+                {selReq.status==="Pending"&&<div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+                  {!showReject&&<div style={{ display:"flex", gap:8 }}>
+                    <button className="bh" onClick={function(){approveReq(selReq.id);}} style={{ flex:1, background:"#16a34a", color:"#fff", border:"none", borderRadius:8, padding:"12px 0", fontFamily:"inherit", fontSize:11, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase" }}>✓ Approve → Queue</button>
+                    <button className="bh" onClick={function(){setShowReject(true);}} style={{ flex:1, background:"rgba(239,68,68,0.08)", color:"#ef4444", border:"1px solid rgba(239,68,68,0.3)", borderRadius:8, padding:"12px 0", fontFamily:"inherit", fontSize:11, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase" }}>✕ Reject</button>
+                  </div>}
+                  {showReject&&<div style={{ background:"rgba(239,68,68,0.06)", border:"1px solid rgba(239,68,68,0.25)", borderRadius:8, padding:13 }}>
+                    <div style={{ marginBottom:10 }}><Lbl>Reason for rejection (sent to teacher)</Lbl><textarea value={rejectNote} onChange={function(e){setRejectNote(e.target.value);}} rows={2} placeholder="e.g. Model exceeds build volume, please split into parts..." style={Object.assign({},smallInput,{resize:"vertical",lineHeight:1.6})}/></div>
+                    <div style={{ display:"flex", gap:8 }}>
+                      <button className="bh" onClick={function(){rejectReq(selReq.id, rejectNote);}} disabled={!rejectNote.trim()} style={{ flex:1, background:rejectNote.trim()?"#dc2626":"#334155", color:rejectNote.trim()?"#fff":"#64748b", border:"none", borderRadius:7, padding:"10px 0", fontFamily:"inherit", fontSize:10, cursor:rejectNote.trim()?"pointer":"not-allowed", letterSpacing:"0.08em", textTransform:"uppercase" }}>Confirm Reject + Email</button>
+                      <button className="bh" onClick={function(){setShowReject(false);setRejectNote("");}} style={{ flex:1, background:"transparent", color:"#64748b", border:"1px solid #111827", borderRadius:7, padding:"10px 0", fontFamily:"inherit", fontSize:10, cursor:"pointer" }}>Cancel</button>
+                    </div>
+                  </div>}
+                </div>}
+
+                {isSchedulable(selReq)&&<div style={{ background:"rgba(59,130,246,0.05)", border:"1px solid rgba(59,130,246,0.2)", borderRadius:8, padding:13 }}>
+                  <div style={{ fontSize:9, color:"#60a5fa", letterSpacing:"0.1em", marginBottom:8 }}>SCHEDULE — {MACHINES[reqMachine(selReq)].emoji} {MACHINES[reqMachine(selReq)].name.toUpperCase()}</div>
+                  {selReq.scheduledAt&&!schedOpen&&<div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", gap:8 }}>
+                    <div>
+                      <div style={{ fontSize:13, color:"#60a5fa", fontWeight:600 }}>📅 {fmtSched(selReq.scheduledAt)}</div>
+                      <div style={{ fontSize:10, color:"#64748b", marginTop:2 }}>Est. duration {fmtH(estJobHours(selReq))}</div>
+                    </div>
+                    <div style={{ display:"flex", gap:6 }}>
+                      <button className="bh" onClick={function(){setSchedDT(toLocalDTValue(selReq.scheduledAt));setSchedOpen(true);}} style={{ background:"#1e293b", color:"#60a5fa", border:"1px solid rgba(59,130,246,0.3)", borderRadius:6, padding:"6px 12px", fontFamily:"inherit", fontSize:10, cursor:"pointer" }}>Reschedule</button>
+                      <button className="bh" onClick={function(){unscheduleReq(selReq.id);}} style={{ background:"transparent", color:"#64748b", border:"1px solid #334155", borderRadius:6, padding:"6px 12px", fontFamily:"inherit", fontSize:10, cursor:"pointer" }}>Remove</button>
+                    </div>
+                  </div>}
+                  {(!selReq.scheduledAt||schedOpen)&&<div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+                    <input type="datetime-local" value={schedDT} min={toLocalDTValue(new Date())} onChange={function(e){setSchedDT(e.target.value);}} style={Object.assign({},smallInput,{colorScheme:"dark"})}/>
+                    <div style={{ display:"flex", gap:8 }}>
+                      <button className="bh" onClick={function(){var s=findNextSlot(requests,selReq);if(s)setSchedDT(toLocalDTValue(s));}} style={{ flex:1, background:"#1e293b", color:"#a78bfa", border:"1px solid rgba(168,85,247,0.3)", borderRadius:7, padding:"9px 0", fontFamily:"inherit", fontSize:10, cursor:"pointer" }}>⚡ Next free slot</button>
+                      <button className="bh" onClick={function(){if(schedDT){scheduleReq(selReq,schedDT,true);setSchedOpen(false);setSchedDT("");}}} disabled={!schedDT} style={{ flex:1, background:schedDT?"#2563eb":"#334155", color:schedDT?"#fff":"#64748b", border:"none", borderRadius:7, padding:"9px 0", fontFamily:"inherit", fontSize:10, cursor:schedDT?"pointer":"not-allowed", letterSpacing:"0.06em", textTransform:"uppercase" }}>Confirm + Notify</button>
+                      {schedOpen&&<button className="bh" onClick={function(){setSchedOpen(false);setSchedDT("");}} style={{ background:"transparent", color:"#64748b", border:"1px solid #111827", borderRadius:7, padding:"9px 12px", fontFamily:"inherit", fontSize:10, cursor:"pointer" }}>Cancel</button>}
+                    </div>
+                    <div style={{ fontSize:10, color:"#475569", lineHeight:1.6 }}>Approving via schedule moves Pending jobs into the queue. Slots start within lab hours ({LAB_OPEN_H}:00–{LAB_CLOSE_H}:00 weekdays); long prints can run overnight.</div>
+                  </div>}
+                </div>}
+
+                {selReq.status==="Failed"&&<button className="bh" onClick={function(){requeueFailed(selReq.id);}} style={{ background:"#f59e0b", color:"#0f172a", border:"none", borderRadius:8, padding:"12px 0", fontFamily:"inherit", fontSize:11, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase", fontWeight:600 }}>↻ Re-queue Job</button>}
+
                 {selReq.status==="Queued"&&(!confStart
                   ?<button className="bh" onClick={function(){setConfStart(true);}} style={{ background:"#2563eb", color:"#fff", border:"none", borderRadius:8, padding:"12px 0", fontFamily:"inherit", fontSize:11, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase" }}>Start Print + Notify Teacher</button>
                   :<div style={{ background:"rgba(59,130,246,0.07)", border:"1px solid rgba(59,130,246,0.25)", borderRadius:8, padding:13 }}>
@@ -4615,6 +5007,14 @@ async function scrapeModelUrl(url) {
                   <div style={{ marginBottom:4 }}><Lbl>Note to teacher (optional)</Lbl><textarea value={adminNote} onChange={function(e){setAdminNote(e.target.value);}} rows={2} placeholder="e.g. Slight delay..." style={Object.assign({},smallInput,{resize:"vertical",lineHeight:1.6})}/></div>
                   <button className="bh" onClick={function(){markDone(selReq);}} style={{ background:"#16a34a", color:"#fff", border:"none", borderRadius:8, padding:"12px 0", fontFamily:"inherit", fontSize:11, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase" }}>Mark Done + Send Pickup Email</button>
                   <button className="bh" onClick={function(){sendStartEmail(selReq,admin,adminNote);}} style={{ background:"transparent", color:"#3b82f6", border:"1px solid rgba(59,130,246,0.25)", borderRadius:7, padding:"9px 0", fontFamily:"inherit", fontSize:10, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase" }}>Resend Start Notification</button>
+                  {!showFail&&<button className="bh" onClick={function(){setShowFail(true);}} style={{ background:"rgba(239,68,68,0.06)", color:"#ef4444", border:"1px solid rgba(239,68,68,0.25)", borderRadius:7, padding:"9px 0", fontFamily:"inherit", fontSize:10, cursor:"pointer", letterSpacing:"0.08em", textTransform:"uppercase" }}>⚠ Mark Failed</button>}
+                  {showFail&&<div style={{ background:"rgba(239,68,68,0.06)", border:"1px solid rgba(239,68,68,0.25)", borderRadius:8, padding:13 }}>
+                    <div style={{ marginBottom:10 }}><Lbl>What went wrong? (sent to teacher)</Lbl><textarea value={failNote} onChange={function(e){setFailNote(e.target.value);}} rows={2} placeholder="e.g. Print detached from bed at layer 40..." style={Object.assign({},smallInput,{resize:"vertical",lineHeight:1.6})}/></div>
+                    <div style={{ display:"flex", gap:8 }}>
+                      <button className="bh" onClick={function(){markFailed(selReq, failNote);}} disabled={!failNote.trim()} style={{ flex:1, background:failNote.trim()?"#dc2626":"#334155", color:failNote.trim()?"#fff":"#64748b", border:"none", borderRadius:7, padding:"10px 0", fontFamily:"inherit", fontSize:10, cursor:failNote.trim()?"pointer":"not-allowed", letterSpacing:"0.08em", textTransform:"uppercase" }}>Confirm Failed + Email</button>
+                      <button className="bh" onClick={function(){setShowFail(false);setFailNote("");}} style={{ flex:1, background:"transparent", color:"#64748b", border:"1px solid #111827", borderRadius:7, padding:"10px 0", fontFamily:"inherit", fontSize:10, cursor:"pointer" }}>Cancel</button>
+                    </div>
+                  </div>}
                 </div>}
                 <div>
                   <div style={{ fontSize:9, color:"#475569", letterSpacing:"0.1em", marginBottom:6 }}>MANUAL STATUS</div>

@@ -5,7 +5,9 @@ A full-featured 3D print job management system for teachers and lab admins at MA
 ## Features
 
 - **Teacher submission wizard** — 3-step form with STL upload, 3D preview, and auto-fill from URL or filename
-- **Live print queue** — admins manage jobs with drag-to-reorder, status updates, and email notifications
+- **STL/design file storage** — uploaded files (up to 50MB) are stored in the browser's IndexedDB and downloadable by admins from the queue
+- **Live print queue** — admins approve/reject jobs with drag-to-reorder, status updates, and email notifications
+- **Machine schedule** — assign 3D print and laser jobs to time slots on the Bambu X1C and H2D, with next-free-slot auto-scheduling and conflict detection
 - **Filament inventory** — Bambu Lab catalog with stock tracking and shopping list generation
 - **Admin insights** — charts and tables broken down by department and teacher
 - **Monthly reports** — printable usage summaries
@@ -59,19 +61,20 @@ Every push to `main` triggers a new build via the GitHub Actions workflow in `.g
 
 ## Data Storage
 
-Data is stored in the browser's `localStorage` — meaning each device has its own independent queue. This is fine for a single-admin setup (one person managing the printer from one computer).
+Data (requests, uploaded STL/design files, admin accounts, inventory) is stored in the browser's **IndexedDB** — each device has its own independent queue by default. Uploaded files up to 50MB are kept and can be downloaded by admins.
 
-For a shared queue visible to multiple admins on different devices, the next step is connecting to [Supabase](https://supabase.com) (free tier) as a shared database. See the project roadmap below.
+For a shared queue visible to multiple admins on different devices, connect [Supabase](https://supabase.com) (free tier) via **Queue → Shared Queue** — the setup modal includes the SQL to paste. Files up to ~3.7MB sync to the shared queue; larger files stay on the device they were uploaded from.
 
 ---
 
 ## Roadmap
 
-- [ ] Supabase integration for shared real-time queue
+- [x] Supabase integration for shared real-time queue
+- [x] Email sending via EmailJS (no server required)
+- [x] Job scheduling on the X1C printer and H2D laser
 - [ ] Google Drive file storage for STL uploads
 - [ ] Google Sign-In via Workspace for Education
 - [ ] Bambu printer live status via local LAN API
-- [ ] Email sending via EmailJS (no server required)
 
 ---
 
