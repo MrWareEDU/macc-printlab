@@ -2376,7 +2376,9 @@ function LaserWizard({ form, setForm, step, setStep, submitted, confetti, laserF
 
 // ─── First-Run Setup (shown when no admin accounts exist yet) ─────────────────
 function FirstRunSetup({ onComplete }) {
-  var sf=useState({name:"",email:"",role:"Admin",password:"",confirm:""}); var form=sf[0],setForm=sf[1];
+  // The first account is always Head of STEM — only that role can add the
+  // other admin accounts, so anything else would be a dead end.
+  var sf=useState({name:"",email:"",role:"Head of STEM",password:"",confirm:""}); var form=sf[0],setForm=sf[1];
   var serr=useState(""); var err=serr[0],setErr=serr[1];
   var ssav=useState(false); var saving=ssav[0],setSaving=ssav[1];
   function upd(k){ return function(e){ setForm(function(f){return Object.assign({},f,{[k]:e.target.value});}); }; }
@@ -2400,9 +2402,8 @@ function FirstRunSetup({ onComplete }) {
       <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
         <div><Lbl>Your name</Lbl><input value={form.name} onChange={upd("name")} placeholder="e.g. Robert W." style={baseInput} required/></div>
         <div><Lbl>Role</Lbl>
-          <select value={form.role} onChange={upd("role")} style={selectStyle}>
-            <option>Admin</option><option>Head of STEM</option>
-          </select>
+          <div style={{ background:"#0f172a", border:"1px solid #111827", borderRadius:8, padding:"10px 13px", color:"#e2e8f0", fontFamily:"'DM Mono',monospace", fontSize:13 }}>Head of STEM</div>
+          <div style={{ fontSize:10, color:"#64748b", marginTop:4 }}>The first account manages the others — you can add more admins after setup.</div>
         </div>
       </div>
       <div><Lbl>School email</Lbl><input value={form.email} onChange={upd("email")} type="email" placeholder="you@school.edu.au" style={baseInput} required/></div>
